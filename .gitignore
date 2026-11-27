@@ -1,0 +1,25 @@
+# 数据集和实验输出
+/*/data/raw/*
+/*/data/processed/*
+/*/data/annotations/*
+/*/outputs/*
+!/*/data/raw/.gitkeep
+!/*/data/processed/.gitkeep
+!/*/data/annotations/.gitkeep
+!/*/outputs/.gitkeep
+
+# 模型权重和导出文件
+*.pt
+*.pth
+*.onnx
+
+# Python 环境和缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
