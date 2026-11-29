@@ -1,4 +1,6 @@
 import os
+import json
+from pathlib import Path
 from data.base_dataset import BaseDataset, get_transform
 from data.image_folder import make_dataset
 from PIL import Image
@@ -16,6 +18,12 @@ class UnalignedDataset(BaseDataset):
     '/path/to/data/testA' and '/path/to/data/testB' during test time.
     """
 
+    @staticmethod
+    def modify_commandline_options(parser, is_train):
+        if is_train:
+            parser.add_argument("--rpc_train_manifest", help="Read trainA/trainB paths without directory traversal")
+        return parser
+
     def __init__(self, opt):
         """Initialize this dataset class.
 
@@ -26,8 +34,25 @@ class UnalignedDataset(BaseDataset):
         self.dir_A = os.path.join(opt.dataroot, opt.phase + "A")  # create a path '/path/to/data/trainA'
         self.dir_B = os.path.join(opt.dataroot, opt.phase + "B")  # create a path '/path/to/data/trainB'
 
-        self.A_paths = sorted(make_dataset(self.dir_A, opt.max_dataset_size))  # load images from '/path/to/data/trainA'
-        self.B_paths = sorted(make_dataset(self.dir_B, opt.max_dataset_size))  # load images from '/path/to/data/trainB'
+        if getattr(opt, "rpc_train_manifest", None):
+            manifest = Path(opt.rpc_train_manifest)
+            lists = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            paths = []
+            for key in ("trainA", "trainB"):
+                entries = lists.get(key) if isinstance(lists, dict) else None
+                if not isinstance(entries, list) or not entries or not all(isinstance(x, str) and x.strip() for x in entries):
+                    raise ValueError(f"{manifest}: expected a nonempty list of paths for {key}")
+                if len(set(entries)) != len(entries):
+                    raise ValueError(f"{manifest}: duplicate paths in {key}")
+                limit = min(len(entries), opt.max_dataset_size)
+                paths.append([str(manifest.parent / path) for path in entries[:limit]])
+            self.A_paths, self.B_paths = paths
+            print(f"Read {len(self.A_paths):,} trainA and {len(self.B_paths):,} trainB paths from {manifest}", flush=True)
+        else:
+            self.A_paths = sorted(make_dataset(self.dir_A, opt.max_dataset_size))
+            self.B_paths = sorted(make_dataset(self.dir_B, opt.max_dataset_size))
+            if not self.A_paths or not self.B_paths:
+                raise ValueError(f"Empty CycleGAN domain under {opt.dataroot}")
         self.A_size = len(self.A_paths)  # get the size of dataset A
         self.B_size = len(self.B_paths)  # get the size of dataset B
         btoA = self.opt.direction == "BtoA"

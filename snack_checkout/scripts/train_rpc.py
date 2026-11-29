@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +89,22 @@ def main():
     os.chdir(ROOT / "offline")
 
     model = YOLO(str(weights))
+    from ultralytics.models.yolo.detect import DetectionTrainer
+
+    class RPCTrainer(DetectionTrainer):
+        def get_model(self, cfg=None, weights=None, verbose=True):
+            if isinstance(cfg, dict) and cfg.get("rpc_retained_classifier"):
+                if weights is None or weights.model[-1].nc != self.data["nc"]:
+                    raise ValueError("Retained RPC classifier requires matching checkpoint weights.")
+                # Rebuilding the stock head at nc=20 would shrink its hidden classifier.
+                model = deepcopy(weights).float()
+                if hasattr(model, "criterion"):
+                    del model.criterion
+                for parameter in model.parameters():
+                    parameter.requires_grad_(True)
+                return model
+            return super().get_model(cfg, weights, verbose)
+
     if not args.resume:
         from ultralytics.utils import YAML
 
@@ -120,9 +137,7 @@ def main():
 
     # An empty device argument keeps the single-GPU UUID mask set before torch was loaded.
     if args.resume:
-        from ultralytics.models.yolo.detect import DetectionTrainer
-
-        class RPCResumeTrainer(DetectionTrainer):
+        class RPCResumeTrainer(RPCTrainer):
             def check_resume(self, overrides):
                 super().check_resume(overrides)
                 self.args.data = str(data)
@@ -137,6 +152,7 @@ def main():
         return
 
     model.train(
+        trainer=RPCTrainer,
         data=str(data), device="", epochs=args.epochs if args.epochs is not None else 50,
         patience=args.patience if args.patience is not None else 10,
         imgsz=args.imgsz if args.imgsz is not None else 640,

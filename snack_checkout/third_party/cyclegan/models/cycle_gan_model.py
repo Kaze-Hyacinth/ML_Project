@@ -1,7 +1,9 @@
+import json
+from pathlib import Path
 import torch
 import itertools
 from util.image_pool import ImagePool
-from util.rpc_foreground import syn_foreground
+from util.rpc_foreground import syn_foreground, background_artifact_loss
 from .base_model import BaseModel
 from . import networks
 
@@ -40,6 +42,8 @@ class CycleGANModel(BaseModel):
         """
         parser.set_defaults(no_dropout=True)  # default CycleGAN did not use dropout
         if is_train:
+            parser.add_argument("--lambda_rpc_background", type=float, default=0.0)
+            parser.add_argument("--rpc_background_profile", help="Calibrated RGB table bounds for RPC trainB")
             parser.add_argument("--lambda_rpc_foreground", type=float, default=0.0,
                                 help="L1 weight on A-to-B foreground pixels for gray RPC Syn inputs")
             parser.add_argument("--lambda_A", type=float, default=10.0, help="weight for cycle loss (A -> B -> A)")
@@ -63,10 +67,19 @@ class CycleGANModel(BaseModel):
         # specify the training losses you want to print out. The training/test scripts will call <BaseModel.get_current_losses>
         self.loss_names = ["D_A", "G_A", "cycle_A", "idt_A", "D_B", "G_B", "cycle_B", "idt_B"]
         self.foreground_weight = getattr(opt, "lambda_rpc_foreground", 0.0)
-        if self.foreground_weight:
+        self.background_weight = getattr(opt, "lambda_rpc_background", 0.0)
+        if self.foreground_weight or self.background_weight:
             if opt.direction != "AtoB" or opt.input_nc != 3 or opt.output_nc != 3:
                 raise ValueError("RPC foreground loss requires RGB Syn inputs and AtoB direction.")
-            self.loss_names.append("rpc_fg")
+            if self.foreground_weight:
+                self.loss_names.append("rpc_fg")
+            if self.background_weight:
+                profile = json.loads(Path(opt.rpc_background_profile).read_text(encoding="utf-8"))
+                bounds = torch.tensor(profile["bounds"], device=self.device, dtype=torch.float32)
+                if bounds.shape != (2, 3) or not bounds.isfinite().all() or not (bounds[0] <= bounds[1]).all():
+                    raise ValueError("Invalid RPC table colour bounds")
+                self.background_bounds = bounds.view(2, 3, 1, 1)
+                self.loss_names.append("rpc_bg")
         # specify the images you want to save/display. The training/test scripts will call <BaseModel.get_current_visuals>
         visual_names_A = ["real_A", "fake_B", "rec_A"]
         visual_names_B = ["real_B", "fake_A", "rec_B"]
@@ -118,7 +131,7 @@ class CycleGANModel(BaseModel):
         self.real_A = input["A" if AtoB else "B"].to(self.device)
         self.real_B = input["B" if AtoB else "A"].to(self.device)
         self.image_paths = input["A_paths" if AtoB else "B_paths"]
-        if self.foreground_weight:
+        if self.foreground_weight or self.background_weight:
             self.foreground = syn_foreground(input["A"]).to(self.real_A)
 
     def forward(self):
@@ -192,6 +205,11 @@ class CycleGANModel(BaseModel):
             pixels = self.foreground.sum(dim=(1, 2, 3)).clamp_min(1)
             self.loss_rpc_fg = (delta.sum(dim=(1, 2, 3)) / (pixels * self.real_A.shape[1])).mean() * self.foreground_weight
             self.loss_G = self.loss_G + self.loss_rpc_fg
+        if self.background_weight:
+            self.loss_rpc_bg = self.background_weight * background_artifact_loss(
+                self.fake_B, self.foreground, self.background_bounds
+            )
+            self.loss_G = self.loss_G + self.loss_rpc_bg
         self.loss_G.backward()
 
     def optimize_parameters(self):

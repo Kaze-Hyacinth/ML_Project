@@ -10,7 +10,7 @@
 
 ## RPC 检测模型
 
-Windows 单文件版位于 `outputs/rpc_checkout_release/RPC-Checkout.exe`。双击即可启动，内置检测模型、商品目录和演示价目表，使用 CPU 推理。想修改价格时，将自定义的 `rpc_prices.json` 放到 EXE 同一目录，重启即可加载。
+Windows 单文件版位于 `outputs/rpc_checkout_release/RPC-Checkout.exe`。双击即可启动，内置 20 类和 200 类模型、对应商品目录和演示价目表，使用 CPU 推理。想修改价格时，将自定义的 `rpc_prices.json` 放到 EXE 同一目录，重启即可加载。
 
 在 `snack_checkout` 目录下，使用已安装 PyInstaller 和 CPU 推理依赖的打包环境构建 EXE：
 
@@ -28,7 +28,9 @@ Windows 单文件版位于 `outputs/rpc_checkout_release/RPC-Checkout.exe`。双
 
 `configs/rpc_prices.json` 提供 200 个 RPC 商品的演示单价，单位为人民币元。可以修改每项的 `price_cny` 后重启界面，或使用 `--prices` 指定另一份价目表。画面中有未定价商品时，界面会提示补价并禁用结算按钮。
 
-默认加载 `outputs/rpc_syn_45000/weights/best.pt` 和 `data/processed/rpc/products.json`，优先使用可用的 CUDA 显卡。可用 `--camera 1` 选择另一台摄像头，或用 `--device cpu` 指定 CPU。
+「实时识别」旁的下拉框可选 20 类和 200 类模型。默认选择 20 类，可用 `--model 200` 指定 200 类。切换前请停止摄像头，已结算的账单可通过「新一单」解锁。Windows 源码版优先使用可用的 CUDA 显卡，可用 `--camera 1` 选择另一台摄像头，或用 `--device cpu` 指定 CPU。
+
+20 类预设读取 `outputs/rpc20_syn_render_ft_synval/weights/best.pt`（第 1 轮权重）和 `data/processed/rpc20_syn/products.json`。200 类预设继续读取 `outputs/rpc_syn_45000/weights/best.pt` 和 `data/processed/rpc/products.json`。价格按商品的 RPC 编码关联。
 
 本机已构建 `outputs/rpc_yolo11n_init.pt`。它基于 Ultralytics YOLO11n 检测模型，复用 COCO 预训练参数，新商品分类层处于初始状态。默认模型索引 0～199 依次对应 RPC 商品 ID 1～200，以 `rpc_001` 至 `rpc_200` 表示。真实商品识别效果需要微调后评估。
 
@@ -120,11 +122,12 @@ GrabCut 版本输出放在 `data/processed/rpc_syn/`。可选 `--backgrounds` �
 .venv-glm/bin/python -m pip install --no-index --find-links offline/wheels dominate==2.9.1
 .venv-glm/bin/python scripts/rpc_cyclegan.py prepare
 .venv-glm/bin/python scripts/rpc_cyclegan.py train --device 0 --load-size 640 --crop-size 640 --batch 1 --foreground-weight 5 --epochs 10 --decay-epochs 10
+.venv-glm/bin/python scripts/rpc_cyclegan.py render-manifest --images data/processed/rpc_syn_dpnet/images/train
 .venv-glm/bin/python scripts/rpc_cyclegan.py render --device 0 --preserve-foreground
 .venv-glm/bin/python scripts/prepare_rpc_render.py --rendered outputs/rpc_render_results/rpc_cyclegan/test_latest/images --eval-data data/processed/rpc_render_domains/eval.yaml
 ```
 
-Windows 用 `.\.venv\Scripts\python.exe` 调用相同入口。训练和渲染使用 640×640 整图。对 DPNet 默认浅灰背景的 Syn 图，`--foreground-weight` 在训练中惩罚商品前景像素的变化，`--preserve-foreground` 在推理时直接保留估计掩码内的输入像素，并羽化边缘。掩码由浅灰背景分离得到，应抽查浅色包装。生成器保存为 `outputs/rpc_render_checkpoints/rpc_cyclegan/latest_net_G_A.pth`。可先给 `render` 加 `--limit 12 --results outputs/rpc_render_preview` 抽查包装和边框，再执行整批渲染。数据准备阶段生成的 `eval.yaml` 会为 Syn+Render 保留独立的 1,200 张验证图和官方测试集。
+Windows 用 `.\.venv\Scripts\python.exe` 调用相同入口。渲染直接读取输入目录下的 `render_manifest.json`，也可用 `--manifest` 指定已有的 JSON 路径清单。输入图片有变化时，重新运行 `render-manifest` 更新清单。训练和渲染使用 640×640 整图。对 DPNet 默认浅灰背景的 Syn 图，`--foreground-weight` 在训练中惩罚商品前景像素的变化，`--preserve-foreground` 在推理时直接保留估计掩码内的输入像素，并羽化边缘。掩码由浅灰背景分离得到，应抽查浅色包装。生成器保存为 `outputs/rpc_render_checkpoints/rpc_cyclegan/latest_net_G_A.pth`。可先给 `render` 加 `--limit 12 --results outputs/rpc_render_preview` 抽查包装和边框，再执行整批渲染。数据准备阶段生成的 `eval.yaml` 会为 Syn+Render 保留独立的 1,200 张验证图和官方测试集。
 
 ### 训练 YOLO 检测器
 

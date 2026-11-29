@@ -90,10 +90,11 @@ class BaseModel(ABC):
                 net = networks.init_net(net, opt.init_type, opt.init_gain)
 
                 # Load networks if needed
-                if not self.isTrain or opt.continue_train:
+                init_dir = getattr(opt, "rpc_init_dir", None)
+                if not self.isTrain or opt.continue_train or init_dir:
                     load_suffix = f"iter_{opt.load_iter}" if opt.load_iter > 0 else opt.epoch
                     load_filename = f"{load_suffix}_net_{name}.pth"
-                    load_path = self.save_dir / load_filename
+                    load_path = (Path(init_dir) if init_dir else self.save_dir) / load_filename
 
                     if isinstance(net, torch.nn.parallel.DistributedDataParallel):
                         net = net.module

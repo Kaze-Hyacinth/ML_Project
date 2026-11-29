@@ -2,6 +2,25 @@
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
+
+
+def background_artifact_loss(fake, foreground, bounds):
+    """Suppress repeated fine edges on the table and out-of-range colour on distant tiles."""
+    horizontal = F.max_pool2d(foreground, (1, 17), stride=1, padding=(0, 8))
+    far = 1 - F.max_pool2d(horizontal, (17, 1), stride=1, padding=(8, 0))
+    weight = (1 - foreground) * (0.35 + 0.65 * far)
+    curvature = fake.new_zeros(())
+    for rgb, weights in ((fake, weight), (fake.transpose(2, 3), weight.transpose(2, 3))):
+        # All three pixels must belong to the background; ramps cast by shadows cost zero.
+        valid = torch.minimum(torch.minimum(weights[..., :-2], weights[..., 1:-1]), weights[..., 2:])
+        second = rgb[..., :-2] - 2 * rgb[..., 1:-1] + rgb[..., 2:]
+        curvature = curvature + (second.abs() * valid).sum() / (3 * valid.sum()).clamp_min(1)
+    r, g, b = F.avg_pool2d(fake, 16, stride=16).unbind(1)
+    colour = torch.stack((0.299 * r + 0.587 * g + 0.114 * b, r - g, b - g), dim=1)
+    valid = 1 - F.max_pool2d(1 - far, 16, stride=16)
+    outside = (bounds[0] - colour).relu() + (colour - bounds[1]).relu()
+    return curvature * 0.5 + (outside * valid).sum() / (3 * valid.sum()).clamp_min(1)
 
 
 def syn_foreground(source, *, expand=True):

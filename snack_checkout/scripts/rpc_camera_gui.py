@@ -32,6 +32,23 @@ PALETTE = ("#39dfb5", "#ffcb69", "#79adff", "#f699c5", "#c4abff", "#abe47e")
 
 
 @dataclass(frozen=True)
+class ModelProfile:
+    label: str
+    weights: Path
+    catalog: Path
+
+    def is_available(self):
+        return self.weights.is_file() and self.catalog.is_file()
+
+
+MODEL_PROFILES = {
+    "20": ModelProfile("20 类商品", ROOT / "outputs/rpc20_syn_render_ft_synval/weights/best.pt",
+                       ROOT / "data/processed/rpc20_syn/products.json"),
+    "200": ModelProfile("200 类商品", WEIGHTS, CATALOG),
+}
+
+
+@dataclass(frozen=True)
 class Detection:
     box: tuple
     name: str
@@ -179,10 +196,10 @@ def draw_detections(frame, detections, max_size=None):
     return image
 
 
-def camera_loop(args, index, stop, frames, messages, confidence):
+def camera_loop(args, profile, index, stop, frames, messages, confidence):
     capture = None
     try:
-        detector = Detector(args.weights, args.catalog, args.device, args.imgsz)
+        detector = Detector(profile.weights, profile.catalog, args.device, args.imgsz)
         if stop.is_set():
             return
         capture = cv2.VideoCapture(index)
@@ -213,7 +230,7 @@ def camera_loop(args, index, stop, frames, messages, confidence):
         messages.put(("stopped", ""))
 
 
-def run_gui(args, prices):
+def run_gui(args, profile, profiles, prices):
     import tkinter as tk
     from tkinter import ttk
     from PIL import ImageTk
@@ -247,6 +264,8 @@ def run_gui(args, prices):
               background=[("disabled", "#dce4e2"), ("pressed", "#eba840"), ("active", "#ffd584")])
     style.configure("TSpinbox", font=(font, 10), padding=(6, 5), background=page,
                     fieldbackground=surface, foreground=ink, bordercolor=border, arrowsize=12)
+    style.configure("TCombobox", font=(font, 10), padding=(5, 4), foreground=ink,
+                    fieldbackground=surface, bordercolor=border, arrowsize=12)
     style.configure("Horizontal.TScale", background="#6db394", troughcolor="#e1ece5",
                     bordercolor=surface, lightcolor="#6db394", darkcolor="#6db394")
     style.configure("Receipt.Treeview", rowheight=34, font=(font, 10), borderwidth=0,
@@ -314,6 +333,11 @@ def run_gui(args, prices):
     camera_heading = tk.Frame(camera_panel, bg=surface)
     camera_heading.pack(fill="x", pady=(0, 11))
     label(camera_heading, "实时识别", size=14, bold=True).pack(side="left")
+    choices = {entry.label: entry for entry in profiles}
+    model_choice = tk.StringVar(value=profile.label)
+    model_picker = ttk.Combobox(camera_heading, textvariable=model_choice, width=11,
+                                values=tuple(choices), state="readonly")
+    model_picker.pack(side="left", padx=(10, 0))
     settings_button = ttk.Button(camera_heading, text="设备设置")
     settings_button.pack(side="right", padx=(8, 0))
     camera_badge = label(camera_heading, "待开启", bg="#eff4f1", fg=muted, padx=10, pady=4, bold=True)
@@ -449,6 +473,9 @@ def run_gui(args, prices):
         redraw_video()
 
     def update_badge():
+        model_picker.configure(state="disabled" if bill_locked or camera_state in (
+            "连接中", "识别中", "正在停止"
+        ) or len(choices) == 1 else "readonly")
         if bill_locked:
             text, bg, fg = "画面已锁定", "#fbefdc", "#81531c"
         elif camera_state == "识别中":
@@ -479,6 +506,25 @@ def run_gui(args, prices):
 
     video.bind("<Configure>", redraw_video)
 
+    def change_model(_event=None):
+        nonlocal profile, prices, preview_frame, current_bill
+        selected = choices[model_choice.get()]
+        try:
+            selected_prices = load_prices(args.prices, selected.catalog)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            model_choice.set(profile.label)
+            status.configure(text=f"无法切换模型：{exc}")
+            return
+        profile = selected
+        prices = selected_prices
+        preview_frame = None
+        current_bill = make_bill((), prices)
+        display_bill(current_bill)
+        redraw_video()
+        status.configure(text=f"已选择 {profile.label} · 开启摄像头开始识别")
+
+    model_picker.bind("<<ComboboxSelected>>", change_model)
+
     def start_camera():
         nonlocal worker, failed, camera_state
         try:
@@ -492,11 +538,11 @@ def run_gui(args, prices):
         failed = False
         camera_action.configure(text="停止摄像头", command=stop_camera, style="TButton")
         camera_input.configure(state="disabled")
-        status.configure(text="正在加载权重并打开摄像头…")
+        status.configure(text=f"正在加载 {profile.label}模型并打开摄像头…")
         camera_state = "连接中"
         update_badge()
         worker = threading.Thread(
-            target=camera_loop, args=(args, index, stop, frames, messages, lambda: threshold_value),
+            target=camera_loop, args=(args, profile, index, stop, frames, messages, lambda: threshold_value),
             daemon=True
         )
         worker.start()
@@ -560,6 +606,7 @@ def run_gui(args, prices):
     camera_action.configure(command=start_camera)
     checkout_button.configure(command=checkout)
     next_button.configure(command=new_order)
+    update_badge()
     root.protocol("WM_DELETE_WINDOW", close)
     root.after(30, update_view)
     root.mainloop()
@@ -567,8 +614,9 @@ def run_gui(args, prices):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, default=WEIGHTS)
-    parser.add_argument("--catalog", type=Path, default=CATALOG)
+    parser.add_argument("--model", choices=MODEL_PROFILES, help="RPC model preset (default: 20 when available)")
+    parser.add_argument("--weights", type=Path, help="Override the preset's checkpoint path")
+    parser.add_argument("--catalog", type=Path, help="Override the preset's product catalog path")
     parser.add_argument("--prices", type=Path, default=PRICE_LIST, help="Editable CNY price list for the GUI")
     parser.add_argument("--device", default="auto", help="auto, cpu, or a CUDA index")
     parser.add_argument("--camera", type=int, default=0)
@@ -580,10 +628,17 @@ def main():
     args = parser.parse_args()
     if not 0.05 <= args.conf <= 0.95 or args.imgsz < 32 or args.camera < 0:
         parser.error("Use --conf 0.05–0.95, --imgsz >= 32 and a nonnegative camera index.")
+    custom = bool(args.weights or args.catalog)
+    model_key = args.model or ("20" if not custom and MODEL_PROFILES["20"].is_available() else "200")
+    profile = MODEL_PROFILES[model_key]
+    if custom:
+        profile = ModelProfile("自定义模型", args.weights or profile.weights, args.catalog or profile.catalog)
+    presets = [entry for entry in MODEL_PROFILES.values() if entry.is_available()]
+    profiles = presets if profile in presets else [profile, *presets]
     if args.image:
         import numpy as np
 
-        detector = Detector(args.weights, args.catalog, args.device, args.imgsz)
+        detector = Detector(profile.weights, profile.catalog, args.device, args.imgsz)
         with Image.open(args.image) as source:
             rgb = np.array(ImageOps.exif_transpose(source).convert("RGB"))
         frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -595,12 +650,14 @@ def main():
             print(f"{detection.name} {detection.confidence:.0%}")
     else:
         try:
-            prices = load_prices(args.prices, args.catalog)
+            if not profile.is_available():
+                raise FileNotFoundError(f"模型或商品目录缺失：{profile.weights} / {profile.catalog}")
+            prices = load_prices(args.prices, profile.catalog)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if FROZEN:
-                raise ValueError(f"无法读取价目表：{exc}") from exc
-            parser.error(f"无法读取价目表：{exc}")
-        run_gui(args, prices)
+                raise ValueError(f"无法初始化模型和价目表：{exc}") from exc
+            parser.error(f"无法初始化模型和价目表：{exc}")
+        run_gui(args, profile, profiles, prices)
 
 
 if __name__ == "__main__":

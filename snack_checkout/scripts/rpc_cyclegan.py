@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import yaml
 
@@ -21,6 +21,7 @@ RESULTS = ROOT / "outputs/rpc_render_results"
 SYN = PROCESSED / "rpc_syn_dpnet"
 DOMAINS = PROCESSED / "rpc_render_domains"
 EXTENSIONS = {".jpg", ".jpeg", ".png"}
+RENDER_MANIFEST = "render_manifest.json"
 
 
 def images_in(directory):
@@ -66,6 +67,9 @@ def prepare(args):
         eval_cfg = {"val": "images/val", "test": Path(os.path.relpath(test_images, output)).as_posix(),
                     "names": config["names"]}
         (domains / "eval.yaml").write_text(yaml.safe_dump(eval_cfg, sort_keys=False), encoding="utf-8")
+        manifest = {"trainA": [f"trainA/{path.name}" for path in syn_images],
+                    "trainB": [f"trainB/{path.name}" for path in real_images]}
+        (domains / "train_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         print(f"Held-out validation: {len(validation_names):,} images", flush=True)
         domains.rename(output)
     print(f"CycleGAN domains: {output}")
@@ -91,12 +95,25 @@ def run_upstream(entry, args, options):
 
 def train(args):
     root = args.domains.resolve()
-    if not all(images_in(root / name) for name in ("trainA", "trainB")):
-        raise ValueError("Prepare nonempty trainA and trainB domains before training.")
+    manifest = args.train_manifest or root / "train_manifest.json"
     output = args.checkpoints.resolve() / args.name
     if output.exists():
         raise FileExistsError(f"Run already exists: {output}. Choose a new --name.")
+    options = []
+    if args.train_manifest or manifest.is_file():
+        options.extend(["--rpc_train_manifest", str(manifest.resolve(strict=True))])
+    if args.init_from:
+        initial = args.init_from.resolve()
+        for net in ("G_A", "G_B", "D_A", "D_B"):
+            checkpoint = initial / f"{args.init_epoch}_net_{net}.pth"
+            if not checkpoint.is_file():
+                raise FileNotFoundError(checkpoint)
+        options.extend(["--rpc_init_dir", str(initial), "--epoch", str(args.init_epoch)])
+    if args.background_weight:
+        profile = args.background_profile.resolve(strict=True)
+        options.extend(["--lambda_rpc_background", str(args.background_weight), "--rpc_background_profile", str(profile)])
     run_upstream("train.py", args, [
+        *options, "--lr", str(args.lr), "--rpc_save_steps", str(args.save_steps),
         "--dataroot", str(root), "--model", "cycle_gan", "--dataset_mode", "unaligned",
         "--preprocess", "resize_and_crop", "--load_size", str(args.load_size),
         "--crop_size", str(args.crop_size), "--no_flip", "--batch_size", str(args.batch),
@@ -104,6 +121,22 @@ def train(args):
         "--lambda_rpc_foreground", str(args.foreground_weight),
         "--n_epochs_decay", str(args.decay_epochs), "--save_epoch_freq", "1", "--print_freq", "25",
     ])
+
+
+def write_render_manifest(directory):
+    images = images_in(directory)
+    if not images or len({path.stem.casefold() for path in images}) != len(images):
+        raise ValueError("Render source must contain images with unique stems.")
+    target = directory / RENDER_MANIFEST
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+        staged = Path(stream.name)
+        json.dump([image.name for image in images], stream, indent=2)
+        stream.write("\n")
+    try:
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+    print(f"Saved {len(images):,} paths to {target}", flush=True)
 
 
 def render(args):
@@ -114,17 +147,18 @@ def render(args):
     output = results / args.name / f"test_{args.epoch}"
     if output.exists():
         raise FileExistsError(f"Render output exists: {output}. Choose a new --results directory.")
-    if args.manifest:
-        manifest = args.manifest.resolve()
-        print(f"Reading image list: {manifest}", flush=True)
-        entries = json.loads(manifest.read_text(encoding="utf-8-sig"))
-        if not isinstance(entries, list) or not all(isinstance(name, str) and name for name in entries):
-            raise ValueError("Render manifest must be a JSON array of image paths.")
-        images = [manifest.parent / name for name in entries]
-    else:
+    manifest = args.manifest
+    if manifest is None:
         source = args.images.resolve() if args.images else args.syn.resolve() / "images/train"
-        print(f"Listing input images: {source}", flush=True)
-        images = images_in(source)
+        manifest = source / RENDER_MANIFEST
+        if not manifest.is_file():
+            raise FileNotFoundError(f"Missing {manifest}. Run 'render-manifest --images \"{source}\"' once or pass --manifest.")
+    manifest = manifest.resolve()
+    print(f"Reading image list: {manifest}", flush=True)
+    entries = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    if not isinstance(entries, list) or not all(isinstance(name, str) and name.strip() for name in entries):
+        raise ValueError("Render manifest must be a JSON array of image paths.")
+    images = [manifest.parent / name for name in entries]
     if args.limit:
         images = images[:args.limit]
     if not images or len({path.stem.casefold() for path in images}) != len(images):
@@ -166,10 +200,19 @@ def main():
     prep.add_argument("--syn-limit", type=int, default=0, help="Use all Syn images when set to zero")
     prep.add_argument("--real-per-level", type=int, default=1600, help="Use at most this many real training images per level")
     prep.add_argument("--val-per-level", type=int, default=400, help="Use at most this many held-out validation images per level")
+    manifest = subcommands.add_parser("render-manifest", help="Build a reusable image list before rendering")
+    manifest.add_argument("--images", type=Path, required=True, help="Render input image directory")
     fit = subcommands.add_parser("train", help="Train the upstream CycleGAN")
     add_runtime_options(fit)
     fit.add_argument("--domains", type=Path, default=DOMAINS)
+    fit.add_argument("--train-manifest", type=Path, help="JSON with trainA/trainB path lists (default: domains/train_manifest.json if present)")
     fit.add_argument("--crop-size", type=int, default=640)
+    fit.add_argument("--init-from", type=Path, help="Experiment directory containing the four initial network weights")
+    fit.add_argument("--init-epoch", type=int, help="Epoch to load from --init-from")
+    fit.add_argument("--lr", type=float, default=0.0002, help="Initial Adam learning rate")
+    fit.add_argument("--save-steps", type=int, default=5000, help="Save an iter_N checkpoint every N optimizer updates")
+    fit.add_argument("--background-weight", type=float, default=0.0)
+    fit.add_argument("--background-profile", type=Path, default=ROOT / "configs/rpc_table_background.json")
     fit.add_argument("--foreground-weight", type=float, default=0.0, help="RPC gray-background Syn foreground L1 weight")
     fit.add_argument("--batch", type=int, default=1)
     fit.add_argument("--workers", type=int, default=2)
@@ -188,6 +231,9 @@ def main():
     infer.add_argument("--generated-only", action="store_true", help="Skip saving copies of the input images")
     infer.add_argument("--preserve-foreground", action="store_true", help="Keep foreground pixels in gray-background Syn images")
     args = parser.parse_args()
+    if args.command == "render-manifest":
+        write_render_manifest(args.images.resolve())
+        return
     if args.command == "prepare":
         if not 1 <= args.real_per_level <= 1600 or not 1 <= args.val_per_level <= 400 or args.syn_limit < 0:
             parser.error("Use --real-per-level 1–1600, --val-per-level 1–400 and nonnegative --syn-limit")
@@ -196,6 +242,12 @@ def main():
     if args.load_size < 32 or args.load_size % 4:
         parser.error("--load-size must be a multiple of four and at least 32")
     if args.command == "train":
+        if bool(args.init_from) != (args.init_epoch is not None) or (args.init_epoch is not None and args.init_epoch < 1):
+            parser.error("Specify --init-from and a positive --init-epoch together.")
+        if args.save_steps < 1 or not math.isfinite(args.lr) or args.lr <= 0:
+            parser.error("--save-steps and --lr must be positive.")
+        if not math.isfinite(args.background_weight) or args.background_weight < 0:
+            parser.error("--background-weight must be finite and nonnegative.")
         if not math.isfinite(args.foreground_weight) or args.foreground_weight < 0:
             parser.error("--foreground-weight must be finite and nonnegative")
         if not 32 <= args.crop_size <= args.load_size or args.crop_size % 4:
